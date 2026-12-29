@@ -291,23 +291,110 @@
     </form></div>
 </div>
 
+{{-- Etkinlik Düzenleme Modalı --}}
+<div class="modal fade" id="editEventModal" tabindex="-1">
+    <div class="modal-dialog"><form method="POST" id="editEventForm" action="#" class="modal-content">
+        @csrf @method('PUT')
+        <div class="modal-header"><h6 class="modal-title">Takvim Etkinliğini Düzenle</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body row g-2">
+            <div class="col-12"><label class="form-label small">Başlık *</label><input type="text" name="title" id="editEvTitle" class="form-control form-control-sm" required></div>
+            <div class="col-md-6"><label class="form-label small">Kategori</label><select name="module" id="editEvModule" class="form-select form-select-sm"><option value="genel">Toplantı / Genel</option><option value="egitim">Eğitim</option><option value="proje">Proje</option></select></div>
+            <div class="col-md-6"><label class="form-label small">Konum</label><input type="text" name="location" id="editEvLocation" class="form-control form-control-sm"></div>
+            <div class="col-md-6"><label class="form-label small">Başlangıç *</label><input type="datetime-local" name="start_at" id="editEvStart" class="form-control form-control-sm" required></div>
+            <div class="col-md-6"><label class="form-label small">Bitiş</label><input type="datetime-local" name="end_at" id="editEvEnd" class="form-control form-control-sm"></div>
+            <div class="col-12"><label class="form-label small">Açıklama</label><textarea name="description" id="editEvDesc" rows="2" class="form-control form-control-sm"></textarea></div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-primary btn-sm" type="submit">Değişiklikleri Kaydet</button></div>
+    </form></div>
+</div>
+
 <script>
+function isSafeCalendarUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    const u = raw.trim();
+    if (!u || u.startsWith('//')) return false;
+    if (u.startsWith('/')) return true;
+    try {
+        const parsed = new URL(u);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
 function showCalDetail(ev) {
     const body = document.getElementById('calDetailBody');
     if (!body) return;
-    body.innerHTML = `
-        <div class="fw-semibold mb-1">${ev.title}</div>
-        <div class="mb-2"><span class="badge bg-secondary">${(ev.module||'').toUpperCase()}</span> <span class="badge bg-info text-dark">${ev.status||''}</span></div>
-        <dl class="row mb-2 small">
-            <dt class="col-4 text-muted">Tarih</dt><dd class="col-8">${ev.date || '—'}</dd>
-            <dt class="col-4 text-muted">Saat</dt><dd class="col-8">${ev.time || '—'}</dd>
-            <dt class="col-4 text-muted">Konum</dt><dd class="col-8">${ev.location || '—'}</dd>
-            ${ev.requester ? `<dt class="col-4 text-muted">Talep Eden</dt><dd class="col-8">${ev.requester}</dd>` : ''}
-            ${ev.participants ? `<dt class="col-4 text-muted">Katılımcı</dt><dd class="col-8">${ev.participants}</dd>` : ''}
-            ${ev.meta ? `<dt class="col-4 text-muted">Açıklama</dt><dd class="col-8">${ev.meta}</dd>` : ''}
-        </dl>
-        ${ev.url ? `<a href="${ev.url}" class="btn btn-sm btn-primary w-100">İlgili Kaydı Aç</a>` : ''}
-    `;
+    body.replaceChildren();
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'fw-semibold mb-1';
+    titleEl.textContent = String(ev.title || '');
+
+    const badges = document.createElement('div');
+    badges.className = 'mb-2 d-flex gap-1 flex-wrap';
+    const b1 = document.createElement('span'); b1.className = 'badge bg-secondary'; b1.textContent = String(ev.module || '').toUpperCase();
+    const b2 = document.createElement('span'); b2.className = 'badge bg-info text-dark'; b2.textContent = String(ev.status || '');
+    badges.append(b1, b2);
+
+    const dl = document.createElement('dl');
+    dl.className = 'row mb-2 small';
+    const addRow = (k, v) => {
+        if (v === undefined || v === null || v === '') return;
+        const dt = document.createElement('dt'); dt.className = 'col-4 text-muted'; dt.textContent = k;
+        const dd = document.createElement('dd'); dd.className = 'col-8'; dd.textContent = String(v);
+        dl.append(dt, dd);
+    };
+    addRow('Tarih', ev.date || '—');
+    addRow('Saat', ev.time || '—');
+    addRow('Konum', ev.location || '—');
+    addRow('Talep Eden', ev.requester);
+    addRow('Katılımcı', ev.participants);
+    addRow('Açıklama', ev.meta);
+
+    body.append(titleEl, badges, dl);
+
+    if (isSafeCalendarUrl(ev.url)) {
+        const a = document.createElement('a');
+        a.href = String(ev.url).trim();
+        a.className = 'btn btn-sm btn-primary w-100 mb-2';
+        a.textContent = 'İlgili Kaydı Aç';
+        body.appendChild(a);
+    }
+
+    if (ev.is_calendar_event && ev.can_manage && ev.id) {
+        const actions = document.createElement('div');
+        actions.className = 'd-flex gap-1';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'btn btn-sm btn-outline-primary flex-grow-1';
+        editBtn.textContent = 'Düzenle';
+        editBtn.onclick = () => {
+            document.getElementById('editEventForm').action = `/takvim/etkinlik/${ev.id}`;
+            document.getElementById('editEvTitle').value = ev.title || '';
+            document.getElementById('editEvModule').value = ev.module || 'genel';
+            document.getElementById('editEvLocation').value = ev.location || '';
+            document.getElementById('editEvStart').value = ev.start_input || '';
+            document.getElementById('editEvEnd').value = ev.end_input || '';
+            document.getElementById('editEvDesc').value = ev.meta || '';
+            new bootstrap.Modal(document.getElementById('editEventModal')).show();
+        };
+
+        const delForm = document.createElement('form');
+        delForm.method = 'POST';
+        delForm.action = `/takvim/etkinlik/${ev.id}`;
+        const csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden'; csrfInput.name = '_token'; csrfInput.value = document.querySelector('meta[name="csrf-token"]')?.content || '';
+        const methodInput = document.createElement('input');
+        methodInput.type = 'hidden'; methodInput.name = '_method'; methodInput.value = 'DELETE';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'submit'; delBtn.className = 'btn btn-sm btn-outline-danger'; delBtn.textContent = 'Sil';
+        delForm.append(csrfInput, methodInput, delBtn);
+
+        actions.append(editBtn, delForm);
+        body.appendChild(actions);
+    }
 }
 
 // Ay görünümü sürükle-bırak tarih taşıma
@@ -326,7 +413,12 @@ document.querySelectorAll('[data-drop-date]').forEach((cell) => {
             headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf, Accept: 'application/json' },
             body: JSON.stringify({ target_date: cell.dataset.dropDate }),
         });
-        if (res.ok) window.location.reload();
+        if (res.ok) {
+            window.location.reload();
+        } else {
+            const err = await res.json().catch(() => ({}));
+            alert(err.message || 'Bu etkinliği taşıma yetkiniz bulunmuyor.');
+        }
     });
 });
 </script>

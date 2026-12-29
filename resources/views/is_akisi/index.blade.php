@@ -191,7 +191,18 @@
             <div class="border-top pt-2 mt-3" style="border-color: var(--border) !important;">
                 <div class="fw-semibold mb-1">Sürüm Geçmişi ({{ count($activeDef->versions_json ?? []) }})</div>
                 @forelse(array_reverse($activeDef->versions_json ?? []) as $ver)
-                    <div class="text-muted py-1 border-bottom" style="border-color: var(--border) !important;">v{{ $ver['version'] }} · {{ $ver['saved_at'] }} ({{ $ver['saved_by'] }})</div>
+                    <div class="text-muted py-1 border-bottom d-flex justify-content-between align-items-center gap-1" style="border-color: var(--border) !important;">
+                        <span>v{{ $ver['version'] }} · {{ $ver['saved_at'] }} ({{ $ver['saved_by'] }})</span>
+                        @can('is_akisi.manage')
+                            @if(!empty($ver['graph_json']))
+                                <form method="POST" action="{{ route('is_akisi.definitions.restore', $activeDef) }}" class="d-inline">
+                                    @csrf
+                                    <input type="hidden" name="version" value="{{ $ver['version'] }}">
+                                    <button type="submit" class="btn btn-xs btn-light py-0 px-1" style="font-size:.68rem" title="Bu sürümü yeni taslak olarak geri yükle">Geri Yükle</button>
+                                </form>
+                            @endif
+                        @endcan
+                    </div>
                 @empty
                     <div class="text-muted">İlk sürüm (v{{ $activeDef->version }})</div>
                 @endforelse
@@ -213,10 +224,11 @@
         </div>
         @can('is_akisi.manage')
         @if($activeDef)
-        <form method="POST" action="{{ route('is_akisi.start') }}" class="d-flex gap-1">
+        <form method="POST" action="{{ route('is_akisi.start') }}" class="d-flex flex-wrap gap-1">
             @csrf
             <input type="hidden" name="workflow_definition_id" value="{{ $activeDef->id }}">
-            <input type="text" name="subject_label" class="form-control form-control-sm" placeholder="Süreç konusu (ör. Eğitim Bütçe Onayı)" required>
+            <input type="text" name="subject_label" class="form-control form-control-sm" style="width:210px" placeholder="Süreç konusu (ör. Bütçe Onayı)" required>
+            <input type="number" name="tutar" class="form-control form-control-sm" style="width:110px" placeholder="Tutar (TL)" min="0" step="0.01">
             <button class="btn btn-sm btn-primary text-nowrap" type="submit"><i class="bi bi-play-fill"></i>Süreç Başlat</button>
         </form>
         @endif
@@ -273,12 +285,30 @@
 </div>
 
 @if($activeDef)
+{{-- İzole Test Simülasyonu Modalı --}}
+<div class="modal fade" id="wfTestModal" tabindex="-1">
+    <div class="modal-dialog modal-lg"><div class="modal-content">
+        <div class="modal-header"><h6 class="modal-title"><i class="bi bi-play-circle me-1"></i>İzole İş Akışı Simülasyonu</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+            <div class="row g-2 mb-3">
+                <div class="col-md-3"><label class="form-label small">Modül</label><select id="simModule" class="form-select form-select-sm"><option value="egitim">Eğitim</option><option value="demirbas">Demirbaş</option><option value="finans">Finans</option><option value="proje">Proje</option></select></div>
+                <div class="col-md-3"><label class="form-label small">Test Tutarı (TL)</label><input type="number" id="simTutar" value="75000" class="form-control form-control-sm"></div>
+                <div class="col-md-3"><label class="form-label small">Örnek Rol</label><select id="simRole" class="form-select form-select-sm">@foreach($roles as $r)<option value="{{ $r->slug }}">{{ $r->name }}</option>@endforeach</select></div>
+                <div class="col-md-3"><label class="form-label small">Simülasyon Kararı</label><select id="simDecision" class="form-select form-select-sm"><option value="onayla">Onayla</option><option value="reddet">Reddet</option><option value="revizyon">Revizyon</option></select></div>
+            </div>
+            <div id="wfSimResult" class="small text-muted">Parametreleri seçip “Simülasyonu Çalıştır” butonuna basın. Gerçek veritabanı ve bildirimler etkilenmez.</div>
+        </div>
+        <div class="modal-footer"><button type="button" id="wfRunSimExecBtn" class="btn btn-primary btn-sm"><i class="bi bi-play-fill"></i>Simülasyonu Çalıştır</button></div>
+    </div></div>
+</div>
+
 <script>
 (function(){
     const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
     const saveUrl = @json(route('is_akisi.definitions.graph', $activeDef));
     const testUrl = @json(route('is_akisi.definitions.test', $activeDef));
     const roles = @json($roles);
+    const usersList = @json($users);
     const liveInstance = @json($activeInstance ? ['current_node_id' => $activeInstance->current_node_id, 'status' => $activeInstance->status, 'logs' => $activeInstance->step_logs_json ?? []] : null);
 
     let graph = @json($activeDef->graph_json ?: \App\Models\WorkflowDefinition::sampleGraph($activeDef->module));
@@ -302,7 +332,7 @@
 
     function render() {
         stage.style.transform = `scale(${zoom})`;
-        nodesLayer.innerHTML = '';
+        nodesLayer.replaceChildren();
         const doneIds = new Set((liveInstance?.logs || []).map(l => l.node_id).filter(Boolean));
 
         graph.nodes.forEach((n) => {
@@ -312,16 +342,32 @@
                 if (liveInstance.current_node_id === n.id) liveCls = liveInstance.status === 'reddedildi' ? ' live-error' : ' live-active';
                 else if (doneIds.has(n.id)) liveCls = ' live-done';
             }
-            el.className = `wf-node cat-${n.category || 'temel'}${selectedNodeId === n.id ? ' selected' : ''}${liveCls}`;
-            el.style.left = `${n.x}px`;
-            el.style.top = `${n.y}px`;
-            el.dataset.nodeId = n.id;
-            el.innerHTML = `
-                <div class="wf-port wf-port-in" data-port-in="${n.id}" title="Giriş bağlantısı"></div>
-                <div class="fw-semibold small text-truncate">${n.label}</div>
-                <div class="text-muted" style="font-size:.68rem">${n.type} ${n.config?.role_slug ? '· '+n.config.role_slug : ''}</div>
-                <div class="wf-port wf-port-out" data-port-out="${n.id}" title="Çıkış bağlantısı (tıkla)"></div>
-            `;
+            const safeCat = ['temel', 'onay', 'kosul', 'modul'].includes(n.category) ? n.category : 'temel';
+            el.className = `wf-node cat-${safeCat}${selectedNodeId === n.id ? ' selected' : ''}${liveCls}`;
+            el.style.left = `${Number(n.x) || 0}px`;
+            el.style.top = `${Number(n.y) || 0}px`;
+            el.dataset.nodeId = String(n.id || '');
+
+            const portIn = document.createElement('div');
+            portIn.className = 'wf-port wf-port-in';
+            portIn.dataset.portIn = String(n.id || '');
+            portIn.title = 'Giriş bağlantısı';
+
+            const titleDiv = document.createElement('div');
+            titleDiv.className = 'fw-semibold small text-truncate';
+            titleDiv.textContent = String(n.label || '');
+
+            const metaDiv = document.createElement('div');
+            metaDiv.className = 'text-muted';
+            metaDiv.style.fontSize = '.68rem';
+            metaDiv.textContent = String(n.type || '') + (n.config?.role_slug ? ' · ' + String(n.config.role_slug) : '');
+
+            const portOut = document.createElement('div');
+            portOut.className = 'wf-port wf-port-out';
+            portOut.dataset.portOut = String(n.id || '');
+            portOut.title = 'Çıkış bağlantısı (tıkla)';
+
+            el.append(portIn, titleDiv, metaDiv, portOut);
 
             // Drag node
             let startX, startY, origX, origY, moved = false;
@@ -347,16 +393,16 @@
                 window.addEventListener('mouseup', onUp);
             });
 
-            el.querySelector('[data-port-out]').addEventListener('click', (e) => {
+            portOut.addEventListener('click', (e) => {
                 e.stopPropagation();
                 connectingFrom = n.id;
-                document.getElementById('wfHintText').textContent = `"${n.label}" düğümünden hedef düğümün üst noktasına tıklayın…`;
+                document.getElementById('wfHintText').textContent = `"${String(n.label || '')}" düğümünden hedef düğümün üst noktasına tıklayın…`;
             });
-            el.querySelector('[data-port-in]').addEventListener('click', (e) => {
+            portIn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (connectingFrom && connectingFrom !== n.id) {
                     snapshot();
-                    const lbl = prompt('Bağlantı etiketi (isteğe bağlı, ör: Onaylandı, Eğitim):', '') || '';
+                    const lbl = prompt('Bağlantı etiketi (isteğe bağlı, ör: Onaylandı, Eğitim, tutar > 50000):', '') || '';
                     graph.edges.push({ id: 'e_' + Date.now(), from: connectingFrom, to: n.id, label: lbl });
                     connectingFrom = null;
                     document.getElementById('wfHintText').textContent = 'Bağlantı oluşturuldu.';
@@ -377,7 +423,7 @@
         graph.edges.forEach((ed) => {
             const a = map[ed.from], b = map[ed.to];
             if (!a || !b) return;
-            const x1 = a.x + 90, y1 = a.y + 52, x2 = b.x + 90, y2 = b.y;
+            const x1 = (Number(a.x) || 0) + 90, y1 = (Number(a.y) || 0) + 52, x2 = (Number(b.x) || 0) + 90, y2 = (Number(b.y) || 0);
             const midY = (y1 + y2) / 2;
             const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
             g.setAttribute('class', 'wf-edge-g');
@@ -396,7 +442,7 @@
                 txt.setAttribute('fill', '#2563EB');
                 txt.setAttribute('font-size', '11');
                 txt.setAttribute('font-weight', '600');
-                txt.textContent = ed.label;
+                txt.textContent = String(ed.label);
                 g.appendChild(txt);
             }
             svg.appendChild(g);
@@ -404,7 +450,25 @@
     }
 
     function renderMiniMap() {
-        mini.innerHTML = graph.nodes.map(n => `<rect x="${n.x}" y="${n.y}" width="160" height="46" rx="8" fill="${n.id === selectedNodeId ? '#2563EB' : '#94A3B8'}" opacity="0.75"/>`).join('');
+        const rects = graph.nodes.map((n) => {
+            const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+            r.setAttribute('x', String(Number(n.x) || 0));
+            r.setAttribute('y', String(Number(n.y) || 0));
+            r.setAttribute('width', '160');
+            r.setAttribute('height', '46');
+            r.setAttribute('rx', '8');
+            r.setAttribute('fill', n.id === selectedNodeId ? '#2563EB' : '#94A3B8');
+            r.setAttribute('opacity', '0.75');
+            return r;
+        });
+        mini.replaceChildren(...rects);
+    }
+
+    function mkLabel(text) {
+        const l = document.createElement('label');
+        l.className = 'form-label small mb-1';
+        l.textContent = text;
+        return l;
     }
 
     function selectNode(id) {
@@ -412,50 +476,116 @@
         const n = graph.nodes.find(x => x.id === id);
         document.querySelectorAll('.wf-node').forEach(el => el.classList.toggle('selected', el.dataset.nodeId === id));
         if (!n) return;
-        const roleOpts = roles.map(r => `<option value="${r.slug}" ${(n.config?.role_slug||'')===r.slug?'selected':''}>${r.name}</option>`).join('');
         const isLocked = n.type === 'start' || n.type === 'end';
-        inspector.innerHTML = `
-            <div class="fw-semibold mb-2">${n.label} <span class="badge bg-secondary">${n.category}</span></div>
-            <label class="form-label small mb-1">Düğüm Adı</label>
-            <input type="text" id="insLabel" value="${n.label}" class="form-control form-control-sm mb-2">
-            <label class="form-label small mb-1">Sorumlu Rol</label>
-            <select id="insRole" class="form-select form-select-sm mb-2"><option value="">Seçiniz</option>${roleOpts}</select>
-            <label class="form-label small mb-1">İlgili Modül</label>
-            <input type="text" id="insMod" value="${n.config?.module || ''}" class="form-control form-control-sm mb-2" placeholder="egitim, finans, proje…">
-            <label class="form-label small mb-1">Onay Süresi (Gün)</label>
-            <input type="number" id="insDue" value="${n.config?.due_days || 2}" min="1" class="form-control form-control-sm mb-2">
-            <label class="form-label small mb-1">Koşul İfadesi (Koşul Düğümü)</label>
-            <input type="text" id="insCond" value="${n.config?.condition || ''}" class="form-control form-control-sm mb-2" placeholder="Örn: tutar > 50000">
-            <div class="d-flex gap-1 mt-2">
-                <button type="button" class="btn btn-sm btn-primary flex-grow-1" id="insApply">Uygula</button>
-                <button type="button" class="btn btn-sm btn-light" id="insDup" title="Çoğalt"><i class="bi bi-copy"></i></button>
-                ${isLocked ? '' : '<button type="button" class="btn btn-sm btn-outline-danger" id="insDel" title="Sil"><i class="bi bi-trash"></i></button>'}
-            </div>
-        `;
-        document.getElementById('insApply').onclick = () => {
+
+        inspector.replaceChildren();
+
+        const head = document.createElement('div');
+        head.className = 'fw-semibold mb-2 d-flex align-items-center gap-1 flex-wrap';
+        const headText = document.createElement('span');
+        headText.textContent = String(n.label || '');
+        const badge = document.createElement('span');
+        badge.className = 'badge bg-secondary';
+        badge.textContent = String(n.category || 'temel');
+        head.append(headText, badge);
+
+        const insLabel = document.createElement('input');
+        insLabel.type = 'text'; insLabel.id = 'insLabel'; insLabel.className = 'form-control form-control-sm mb-2';
+        insLabel.value = String(n.label || '');
+
+        const insRole = document.createElement('select');
+        insRole.id = 'insRole'; insRole.className = 'form-select form-select-sm mb-2';
+        const emptyRole = document.createElement('option'); emptyRole.value = ''; emptyRole.textContent = 'Seçiniz';
+        insRole.appendChild(emptyRole);
+        roles.forEach((r) => {
+            const opt = document.createElement('option');
+            opt.value = String(r.slug || '');
+            opt.textContent = String(r.name || '');
+            if ((n.config?.role_slug || '') === r.slug) opt.selected = true;
+            insRole.appendChild(opt);
+        });
+
+        const insAssignee = document.createElement('select');
+        insAssignee.id = 'insAssignee'; insAssignee.className = 'form-select form-select-sm mb-2';
+        const emptyUser = document.createElement('option'); emptyUser.value = ''; emptyUser.textContent = 'Rol bazlı (belirli kişi yok)';
+        insAssignee.appendChild(emptyUser);
+        usersList.forEach((u) => {
+            const opt = document.createElement('option');
+            opt.value = String(u.id);
+            opt.textContent = String(u.name || '');
+            if (String(n.config?.assignee_id || '') === String(u.id)) opt.selected = true;
+            insAssignee.appendChild(opt);
+        });
+
+        const insMod = document.createElement('input');
+        insMod.type = 'text'; insMod.id = 'insMod'; insMod.className = 'form-control form-control-sm mb-2';
+        insMod.placeholder = 'egitim, finans, proje…';
+        insMod.value = String(n.config?.module || '');
+
+        const insDue = document.createElement('input');
+        insDue.type = 'number'; insDue.id = 'insDue'; insDue.min = '1'; insDue.className = 'form-control form-control-sm mb-2';
+        insDue.value = String(n.config?.due_days || 2);
+
+        const insCond = document.createElement('input');
+        insCond.type = 'text'; insCond.id = 'insCond'; insCond.className = 'form-control form-control-sm mb-2';
+        insCond.placeholder = 'Örn: tutar > 50000 AND module == "finans"';
+        insCond.value = String(n.config?.condition || '');
+
+        const btnRow = document.createElement('div');
+        btnRow.className = 'd-flex gap-1 mt-2';
+
+        const applyBtn = document.createElement('button');
+        applyBtn.type = 'button'; applyBtn.id = 'insApply'; applyBtn.className = 'btn btn-sm btn-primary flex-grow-1';
+        applyBtn.textContent = 'Uygula';
+
+        const dupBtn = document.createElement('button');
+        dupBtn.type = 'button'; dupBtn.id = 'insDup'; dupBtn.className = 'btn btn-sm btn-light'; dupBtn.title = 'Çoğalt';
+        const dupIcon = document.createElement('i'); dupIcon.className = 'bi bi-copy'; dupBtn.appendChild(dupIcon);
+
+        btnRow.append(applyBtn, dupBtn);
+
+        if (!isLocked) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button'; delBtn.id = 'insDel'; delBtn.className = 'btn btn-sm btn-outline-danger'; delBtn.title = 'Sil';
+            const delIcon = document.createElement('i'); delIcon.className = 'bi bi-trash'; delBtn.appendChild(delIcon);
+            delBtn.onclick = () => {
+                snapshot();
+                graph.nodes = graph.nodes.filter(x => x.id !== n.id);
+                graph.edges = graph.edges.filter(e => e.from !== n.id && e.to !== n.id);
+                selectedNodeId = null; render();
+            };
+            btnRow.appendChild(delBtn);
+        }
+
+        inspector.append(
+            head,
+            mkLabel('Düğüm Adı'), insLabel,
+            mkLabel('Sorumlu Rol'), insRole,
+            mkLabel('Atanan Kullanıcı (İsteğe Bağlı)'), insAssignee,
+            mkLabel('İlgili Modül'), insMod,
+            mkLabel('Onay Süresi (Gün)'), insDue,
+            mkLabel('Koşul İfadesi (Koşul Düğümü)'), insCond,
+            btnRow
+        );
+
+        applyBtn.onclick = () => {
             snapshot();
-            n.label = document.getElementById('insLabel').value || n.label;
+            n.label = insLabel.value || n.label;
             n.config = Object.assign(n.config || {}, {
-                role_slug: document.getElementById('insRole').value,
-                module: document.getElementById('insMod').value,
-                due_days: parseInt(document.getElementById('insDue').value || '2', 10),
-                condition: document.getElementById('insCond').value,
+                role_slug: insRole.value,
+                assignee_id: insAssignee.value ? parseInt(insAssignee.value, 10) : null,
+                module: insMod.value,
+                due_days: parseInt(insDue.value || '2', 10),
+                condition: insCond.value,
             });
             render();
         };
-        document.getElementById('insDup').onclick = () => {
+        dupBtn.onclick = () => {
             snapshot();
             const copy = JSON.parse(JSON.stringify(n));
             copy.id = 'n_' + Date.now(); copy.x += 40; copy.y += 40; copy.label += ' (Kopya)';
             if (copy.type === 'start' || copy.type === 'end') copy.type = 'action';
             graph.nodes.push(copy); selectNode(copy.id); render();
-        };
-        const delBtn = document.getElementById('insDel');
-        if (delBtn) delBtn.onclick = () => {
-            snapshot();
-            graph.nodes = graph.nodes.filter(x => x.id !== n.id);
-            graph.edges = graph.edges.filter(e => e.from !== n.id && e.to !== n.id);
-            selectedNodeId = null; render();
         };
     }
 
@@ -498,11 +628,16 @@
             }),
         });
         const data = await res.json();
+        document.querySelectorAll('.wf-node.live-error').forEach(el => el.classList.remove('live-error'));
         if (res.ok && data.ok) {
             dirty = false;
             statusEl.textContent = `Kaydedildi: v${data.version} · ${data.status.toUpperCase()} (${data.saved_at})`;
         } else {
-            alert(data.message || 'Kaydetme hatası');
+            (data.problem_nodes || []).forEach((pid) => {
+                const el = document.querySelector(`.wf-node[data-node-id="${CSS.escape(String(pid))}"]`);
+                if (el) el.classList.add('live-error');
+            });
+            alert((data.errors && data.errors.length ? data.errors.join('\n') : data.message) || 'Kaydetme hatası');
         }
     }
 
@@ -519,10 +654,55 @@
         graph.nodes.forEach((n, i) => { n.x = 60 + (i % 4) * 210; n.y = 30 + Math.floor(i / 4) * 120; });
         render();
     });
-    document.getElementById('wfTestRunBtn')?.addEventListener('click', async () => {
-        const res = await fetch(testUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf, Accept: 'application/json' }, body: JSON.stringify({ module: 'egitim' }) });
+    document.getElementById('wfTestRunBtn')?.addEventListener('click', () => {
+        new bootstrap.Modal(document.getElementById('wfTestModal')).show();
+    });
+    document.getElementById('wfRunSimExecBtn')?.addEventListener('click', async () => {
+        const out = document.getElementById('wfSimResult');
+        out.replaceChildren();
+        const res = await fetch(testUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf, Accept: 'application/json' },
+            body: JSON.stringify({
+                module: document.getElementById('simModule').value,
+                tutar: document.getElementById('simTutar').value || 0,
+                role: document.getElementById('simRole').value,
+                decision: document.getElementById('simDecision').value,
+                graph: { nodes: graph.nodes, edges: graph.edges },
+            }),
+        });
         const d = await res.json();
-        if (d.ok) alert('Test Yürütme Yolu (' + d.steps_count + ' adım):\n' + d.path.map((p,i) => `${i+1}. ${p.label}`).join('\n'));
+        const summary = document.createElement('div');
+        summary.className = 'alert ' + (d.ok ? 'alert-success' : 'alert-warning') + ' py-2 small mb-2';
+        summary.textContent = `İzole Simülasyon Sonucu: ${d.terminal_status || 'tamam'} · ${d.steps_count || 0} düğüm (DB değişikliği yapılmadı)`;
+        out.appendChild(summary);
+
+        if (d.validation && d.validation.errors && d.validation.errors.length) {
+            const errBox = document.createElement('div');
+            errBox.className = 'alert alert-danger py-2 small mb-2';
+            errBox.textContent = d.validation.errors.join(' | ');
+            out.appendChild(errBox);
+        }
+
+        const ul = document.createElement('ol');
+        ul.className = 'small mb-2 ps-3';
+        (d.path || []).forEach((p) => {
+            const li = document.createElement('li');
+            li.textContent = `${p.label} [${p.type}]`;
+            ul.appendChild(li);
+        });
+        out.appendChild(ul);
+
+        if (d.edges_taken && d.edges_taken.length) {
+            const h = document.createElement('div'); h.className = 'fw-semibold small mb-1'; h.textContent = 'Seçilen Bağlantılar & Koşul Nedenleri:';
+            const el = document.createElement('ul'); el.className = 'small mb-0 ps-3 text-muted';
+            d.edges_taken.forEach((ed) => {
+                const li = document.createElement('li');
+                li.textContent = `${ed.from} → ${ed.to}` + (ed.label ? ` (${ed.label})` : '') + ` — ${ed.reason || ''}`;
+                el.appendChild(li);
+            });
+            out.append(h, el);
+        }
     });
 
     render();

@@ -213,7 +213,7 @@ class DocumentController extends Controller
 
     public function download(Request $request, Document $belge): StreamedResponse
     {
-        abort_unless($belge->canBeAccessedBy($request->user()), 403, 'Onaylanmamış belge indirilemez.');
+        abort_unless($belge->canBeAccessedBy($request->user()), 403, 'Onaylanmamış veya yetkisiz belge indirilemez.');
         $path = $belge->path;
         $downloadName = $belge->original_name;
         $versionNum = $belge->current_version;
@@ -225,6 +225,7 @@ class DocumentController extends Controller
             $versionNum = $ver->version;
         }
 
+        $this->assertSafePrivatePath($path);
         abort_unless(Storage::disk('local')->exists($path), 404, 'Dosya depolama alanında bulunamadı.');
 
         AuditLog::record(
@@ -241,9 +242,11 @@ class DocumentController extends Controller
         ]);
     }
 
-    public function downloadVersion(Document $belge, DocumentVersion $surum): StreamedResponse
+    public function downloadVersion(Request $request, Document $belge, DocumentVersion $surum): StreamedResponse
     {
+        abort_unless($belge->canBeAccessedBy($request->user()), 403, 'Onaylanmamış veya yetkisiz belge sürümü indirilemez.');
         abort_if($surum->document_id !== $belge->id, 404);
+        $this->assertSafePrivatePath($surum->path);
         abort_unless(Storage::disk('local')->exists($surum->path), 404, 'Sürüm dosyası bulunamadı.');
 
         AuditLog::record(
@@ -267,6 +270,7 @@ class DocumentController extends Controller
             return redirect()->route('dosya.indir', $belge);
         }
 
+        $this->assertSafePrivatePath($belge->path);
         abort_unless(Storage::disk('local')->exists($belge->path), 404, 'Dosya depolama alanında bulunamadı.');
 
         return Storage::disk('local')->response($belge->path, $belge->original_name, [
@@ -274,6 +278,32 @@ class DocumentController extends Controller
             'Content-Disposition' => 'inline; filename="'.addslashes($belge->original_name).'"',
             'X-Content-Type-Options' => 'nosniff',
         ]);
+    }
+
+    /** Private storage dışına çıkış (path traversal, benzer isimli dizin ve symlink) denemelerini engeller. */
+    private function assertSafePrivatePath(string $path): void
+    {
+        $normalized = str_replace('\\', '/', $path);
+        if (
+            $normalized === ''
+            || str_contains($normalized, "\0")
+            || str_contains($normalized, '..')
+            || str_starts_with($normalized, '/')
+            || preg_match('/^[a-zA-Z]:/', $normalized)
+        ) {
+            abort(404, 'Geçersiz dosya yolu.');
+        }
+
+        $root = realpath(Storage::disk('local')->path(''));
+        $full = realpath(Storage::disk('local')->path($path));
+        if ($root === false || $full === false) {
+            abort(404, 'Dosya depolama alanında bulunamadı.');
+        }
+
+        $rootPrefix = rtrim($root, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
+        if ($full === $root || ! str_starts_with($full, $rootPrefix) || is_dir($full)) {
+            abort(404, 'Geçersiz dosya yolu.');
+        }
     }
 
     public function uploadVersion(Request $request, Document $belge): RedirectResponse
@@ -312,9 +342,7 @@ class DocumentController extends Controller
                 'created_at' => now(),
             ]);
 
-            $resetApproval = in_array($locked->module_key, ['egitim', 'destek', 'girisimcilik', 'usi', 'fsmh'], true)
-                || $locked->approved_by !== null;
-
+            // Yeni sürüm yüklendiğinde önceki sürümün onayı taşınmaz; genel belgeler dahil yeniden onay gerekir.
             Document::withoutEvents(fn () => $locked->update([
                 'original_name' => $stored['original_name'],
                 'path' => $stored['path'],
@@ -322,10 +350,10 @@ class DocumentController extends Controller
                 'size' => $stored['size'],
                 'extension' => $stored['extension'],
                 'current_version' => $nextVersion,
-                'approval_status' => $resetApproval ? 'onay_bekliyor' : $locked->approval_status,
-                'approved_by' => $resetApproval ? null : $locked->approved_by,
-                'approved_at' => $resetApproval ? null : $locked->approved_at,
-                'rejection_reason' => $resetApproval ? null : $locked->rejection_reason,
+                'approval_status' => 'onay_bekliyor',
+                'approved_by' => null,
+                'approved_at' => null,
+                'rejection_reason' => null,
             ]));
 
             AuditLog::record(

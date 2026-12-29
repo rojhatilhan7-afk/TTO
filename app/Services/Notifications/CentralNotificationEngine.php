@@ -54,6 +54,8 @@ class CentralNotificationEngine
         $this->processIpRecords($rules->get('fsmh'), $today, $users, $prefs, $stats);
         $this->processInterns($rules->get('stajyer'), $today, $users, $prefs, $stats);
         $this->processPendingDocuments($rules->get('belge_onay'), $today, $users, $prefs, $stats);
+        $this->processOverdueWorkflows($today, $users, $stats);
+        $this->processUpcomingReservations($today, $users, $stats);
 
         return $stats;
     }
@@ -538,6 +540,273 @@ class CentralNotificationEngine
                 }
             }
         }
+    }
+
+    /** İş Akışı olaylarını tekilleştirilmiş ve RBAC kontrollü olarak bildirir. */
+    public function notifyWorkflowEvent(\App\Models\WorkflowInstance $instance, string $eventType, ?User $actor = null, ?array $activeNode = null): int
+    {
+        if (! Schema::hasTable('notification_deliveries')) {
+            return 0;
+        }
+
+        // Süreç tamamlandıysa bekleyen gecikme bildirimlerini iptal et
+        if (in_array($eventType, ['completed', 'rejected', 'approved'], true) && $instance->status !== 'devam_ediyor') {
+            NotificationDelivery::where('source_type', 'is_akisi')
+                ->where('source_id', $instance->id)
+                ->where('reminder_type', 'like', 'overdue_%')
+                ->whereNull('read_at')
+                ->update(['status' => 'iptal_edildi']);
+        }
+
+        $recipients = collect();
+        if ($eventType === 'step_assigned' && $activeNode) {
+            $cfg = $activeNode['config'] ?? [];
+            if (! empty($cfg['assignee_id'])) {
+                $recipients = User::with('role.permissions')->where('id', (int) $cfg['assignee_id'])->where('is_active', true)->get();
+            } elseif (! empty($cfg['role_slug'])) {
+                $recipients = User::with('role.permissions')->where('is_active', true)->get()
+                    ->filter(fn (User $u) => ($u->role?->slug === $cfg['role_slug'] || $u->isSuperAdmin()) && $u->hasPermission('is_akisi.approve'));
+            } else {
+                $recipients = User::with('role.permissions')->where('is_active', true)->get()
+                    ->filter(fn (User $u) => $u->hasPermission('is_akisi.approve'));
+            }
+            $recipients = $recipients->reject(fn (User $u) => $u->id === $instance->started_by && ! $u->isSuperAdmin());
+        } else {
+            if ($instance->started_by && ($starter = User::with('role.permissions')->find($instance->started_by))) {
+                if ($starter->is_active && $starter->hasPermission('is_akisi.view')) {
+                    $recipients->push($starter);
+                }
+            }
+        }
+
+        $nodeLabel = $activeNode['label'] ?? 'Onay';
+        $meta = match ($eventType) {
+            'started' => ['İş Akışı Başlatıldı', "“{$instance->subject_label}” süreci başlatıldı.", 'info', 'bi-play-circle', 'normal'],
+            'step_assigned' => ['Yeni Onay Adımı Atandı', "“{$instance->subject_label}” sürecinde “{$nodeLabel}” adımı onayınızı bekliyor.", 'warning', 'bi-person-check', 'yuksek'],
+            'approved' => ['İş Akışı Adımı Onaylandı', "“{$instance->subject_label}” sürecinde bir adım onaylandı.", 'success', 'bi-check2-circle', 'normal'],
+            'rejected' => ['İş Akışı Reddedildi', "“{$instance->subject_label}” süreci reddedildi.", 'danger', 'bi-x-octagon', 'yuksek'],
+            'revision' => ['Revizyon Talebi', "“{$instance->subject_label}” süreci için revizyon / düzeltme istendi.", 'warning', 'bi-arrow-return-left', 'yuksek'],
+            'completed' => ['İş Akışı Tamamlandı', "“{$instance->subject_label}” süreci tüm onaylardan geçerek tamamlandı.", 'success', 'bi-check2-all', 'normal'],
+            default => ['İş Akışı Güncellemesi', "“{$instance->subject_label}” sürecinde güncelleme oluştu.", 'info', 'bi-diagram-3', 'normal'],
+        };
+
+        $stepTag = $eventType.'_s'.$instance->current_step.'_'.($instance->current_node_id ?: 'n');
+        $dateTag = now()->toDateString();
+        $url = route('is_akisi.index', ['surec' => $instance->id]);
+
+        return $this->sendDirectNotifications($recipients, 'is_akisi', 'is_akisi', $instance->id, $stepTag, $dateTag, $meta[4], $meta[0], $meta[1], $url, $meta[3], $meta[2], 'is_akisi.view');
+    }
+
+    /** Takvim etkinliği olaylarını bildirir; güncelleme/iptalde eski hatırlatmaları temizler. */
+    public function notifyCalendarEvent(\App\Models\CalendarEvent $event, string $action, ?User $actor = null): int
+    {
+        if (! Schema::hasTable('notification_deliveries')) {
+            return 0;
+        }
+
+        if (in_array($action, ['updated', 'cancelled'], true)) {
+            NotificationDelivery::where('source_type', 'takvim_etkinlik')
+                ->where('source_id', $event->id)
+                ->whereNull('read_at')
+                ->update(['status' => 'iptal_edildi']);
+        }
+
+        $recipients = collect();
+        if ($event->created_by && ($owner = User::with('role.permissions')->find($event->created_by))) {
+            if ($owner->is_active && $owner->hasPermission('takvim.view')) {
+                $recipients->push($owner);
+            }
+        }
+        if ($actor && ! $recipients->contains('id', $actor->id) && $actor->hasPermission('takvim.view')) {
+            $recipients->push($actor);
+        }
+
+        $meta = match ($action) {
+            'updated' => ['Takvim Etkinliği Güncellendi', "“{$event->title}” etkinliği {$event->start_at->format('d.m.Y H:i')} olarak güncellendi.", 'info', 'bi-calendar-event', 'normal'],
+            'cancelled' => ['Takvim Etkinliği İptal Edildi', "“{$event->title}” etkinliği takvimden kaldırıldı.", 'warning', 'bi-calendar-x', 'normal'],
+            default => ['Yeni Takvim Etkinliği', "“{$event->title}” etkinliği {$event->start_at->format('d.m.Y H:i')} için planlandı.", 'info', 'bi-calendar-plus', 'normal'],
+        };
+
+        $remKey = $action.'_'.($event->start_at?->format('YmdHi') ?? now()->format('YmdHi'));
+        $url = route('takvim.index', ['tarih' => $event->start_at?->toDateString() ?? now()->toDateString()]);
+
+        return $this->sendDirectNotifications($recipients, 'takvim', 'takvim_etkinlik', $event->id, $remKey, $event->start_at?->toDateString() ?? now()->toDateString(), $meta[4], $meta[0], $meta[1], $url, $meta[3], $meta[2], 'takvim.view');
+    }
+
+    /** Kaynak rezervasyon olaylarını bildirir; iptal/ret durumunda yaklaşan hatırlatmaları iptal eder. */
+    public function notifyReservation(\App\Models\ResourceReservation $reservation, string $action, ?User $actor = null): int
+    {
+        if (! Schema::hasTable('notification_deliveries')) {
+            return 0;
+        }
+
+        if (in_array($action, ['iptal', 'reddedildi'], true)) {
+            NotificationDelivery::where('source_type', 'rezervasyon')
+                ->where('source_id', $reservation->id)
+                ->where('reminder_type', 'like', 'upcoming_%')
+                ->whereNull('read_at')
+                ->update(['status' => 'iptal_edildi']);
+        }
+
+        $recipients = collect();
+        if ($action === 'created') {
+            $recipients = User::with('role.permissions')->where('is_active', true)->get()
+                ->filter(fn (User $u) => $u->hasPermission('takvim.approve'));
+        }
+        if ($reservation->requested_by && ($reqUser = User::with('role.permissions')->find($reservation->requested_by))) {
+            if ($reqUser->is_active && $reqUser->hasPermission('takvim.view') && ! $recipients->contains('id', $reqUser->id)) {
+                $recipients->push($reqUser);
+            }
+        }
+
+        $slot = $reservation->start_at->format('d.m.Y H:i').'–'.$reservation->end_at->format('H:i');
+        $meta = match ($action) {
+            'onaylandi' => ['Rezervasyon Onaylandı', "“{$reservation->resource_name}” ({$slot}) rezervasyonunuz onaylandı.", 'success', 'bi-building-check', 'normal'],
+            'reddedildi' => ['Rezervasyon Reddedildi', "“{$reservation->resource_name}” ({$slot}) rezervasyon talebiniz reddedildi.", 'danger', 'bi-building-x', 'yuksek'],
+            'iptal' => ['Rezervasyon İptal Edildi', "“{$reservation->resource_name}” ({$slot}) rezervasyonu iptal edildi.", 'warning', 'bi-calendar-x', 'normal'],
+            default => ['Yeni Rezervasyon Talebi', "“{$reservation->resource_name}” ({$slot}) için rezervasyon talebi oluşturuldu.", 'info', 'bi-building-add', 'normal'],
+        };
+
+        $url = route('takvim.index', ['gorunum' => 'kaynak', 'tarih' => $reservation->start_at->toDateString()]);
+
+        return $this->sendDirectNotifications($recipients, 'takvim', 'rezervasyon', $reservation->id, 'res_'.$action, $reservation->start_at->toDateString(), $meta[4], $meta[0], $meta[1], $url, $meta[3], $meta[2], 'takvim.view');
+    }
+
+    /** Kaynak çakışması nedeniyle reddedilen rezervasyon denemesini talep sahibine bildirir. */
+    public function notifyReservationConflict(string $resourceName, string $startAt, string $message, User $actor): int
+    {
+        if (! Schema::hasTable('notification_deliveries') || ! $actor->hasPermission('takvim.view')) {
+            return 0;
+        }
+        $dateStr = Carbon::parse($startAt)->toDateString();
+        $remKey = 'conflict_'.md5($resourceName.'|'.$startAt);
+
+        return $this->sendDirectNotifications(
+            collect([$actor]),
+            'takvim',
+            'rezervasyon_cakisma',
+            $actor->id,
+            $remKey,
+            $dateStr,
+            'yuksek',
+            'Kaynak Çakışması Nedeniyle Reddedildi',
+            $message,
+            route('takvim.index', ['gorunum' => 'kaynak', 'tarih' => $dateStr]),
+            'bi-exclamation-octagon',
+            'danger',
+            'takvim.view'
+        );
+    }
+
+    private function processOverdueWorkflows(Carbon $today, $users, array &$stats): void
+    {
+        if (! Schema::hasTable('workflow_instances')) {
+            return;
+        }
+        $overdue = \App\Models\WorkflowInstance::where('status', 'devam_ediyor')
+            ->whereNotNull('due_at')
+            ->where('due_at', '<', $today)
+            ->get();
+
+        foreach ($overdue as $inst) {
+            $recipients = $users->filter(fn (User $u) => $u->id === $inst->started_by || $u->hasPermission('is_akisi.approve'));
+            $created = $this->sendDirectNotifications(
+                $recipients,
+                'is_akisi',
+                'is_akisi',
+                $inst->id,
+                'overdue_'.$today->toDateString(),
+                $inst->due_at->toDateString(),
+                'kritik',
+                'Geciken İş Akışı Süreci',
+                "“{$inst->subject_label}” iş akışı son onay tarihini ({$inst->due_at->format('d.m.Y')}) geçti.",
+                route('is_akisi.index', ['surec' => $inst->id]),
+                'bi-exclamation-triangle',
+                'danger',
+                'is_akisi.view'
+            );
+            $stats['created'] += $created;
+        }
+    }
+
+    private function processUpcomingReservations(Carbon $today, $users, array &$stats): void
+    {
+        if (! Schema::hasTable('resource_reservations')) {
+            return;
+        }
+        $tomorrow = $today->copy()->addDay();
+        $upcoming = \App\Models\ResourceReservation::where('status', 'onaylandi')
+            ->whereDate('start_at', '>=', $today->toDateString())
+            ->whereDate('start_at', '<=', $tomorrow->toDateString())
+            ->get();
+
+        foreach ($upcoming as $res) {
+            $diff = (int) $today->diffInDays($res->start_at->copy()->startOfDay(), false);
+            $recipients = $users->filter(fn (User $u) => $u->id === $res->requested_by && $u->hasPermission('takvim.view'));
+            $created = $this->sendDirectNotifications(
+                $recipients,
+                'takvim',
+                'rezervasyon',
+                $res->id,
+                'upcoming_'.$diff.'d',
+                $res->start_at->toDateString(),
+                'normal',
+                $diff === 0 ? 'Bugünkü Kaynak Rezervasyonunuz' : 'Yaklaşan Kaynak Rezervasyonu',
+                "“{$res->resource_name}” rezervasyonunuz {$res->start_at->format('d.m.Y H:i')} tarihinde başlıyor.",
+                route('takvim.index', ['gorunum' => 'kaynak', 'tarih' => $res->start_at->toDateString()]),
+                'bi-calendar-check',
+                'info',
+                'takvim.view'
+            );
+            $stats['created'] += $created;
+        }
+    }
+
+    private function sendDirectNotifications($recipients, string $category, string $sourceType, int $sourceId, string $reminderType, string $scheduledDate, string $priority, string $title, string $body, string $url, string $icon, string $tone, string $permission): int
+    {
+        $created = 0;
+        foreach ($recipients as $user) {
+            if (! $user instanceof User || ! $user->is_active || ! $user->hasPermission($permission)) {
+                continue;
+            }
+            $dedupKey = "{$user->id}:{$sourceType}:{$sourceId}:{$reminderType}:{$scheduledDate}:in_app";
+            $delivery = $this->createDeduplicatedDelivery($dedupKey, [
+                'user_id' => $user->id,
+                'category' => $category,
+                'source_type' => $sourceType,
+                'source_id' => $sourceId,
+                'reminder_type' => $reminderType,
+                'scheduled_date' => $scheduledDate,
+                'channel' => 'in_app',
+                'priority' => $priority,
+                'title' => $title,
+                'body' => $body,
+                'url' => $url,
+                'status' => 'gonderildi',
+                'sent_at' => now(),
+            ]);
+            if ($delivery) {
+                $user->notify(new AlertNotification([
+                    'key' => $dedupKey,
+                    'title' => $title,
+                    'body' => $body,
+                    'tone' => $tone,
+                    'icon' => $icon,
+                    'url' => $url,
+                    'permission' => $permission,
+                    'category' => $category,
+                    'priority' => $priority,
+                    'delivery_id' => $delivery->id,
+                ]));
+                $latest = $user->notifications()->latest()->first();
+                if ($latest) {
+                    $delivery->update(['notification_id' => $latest->id]);
+                }
+                $created++;
+            }
+        }
+
+        return $created;
     }
 
     private function createDeduplicatedDelivery(string $dedupKey, array $attrs): ?NotificationDelivery

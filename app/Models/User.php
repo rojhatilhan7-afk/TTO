@@ -125,7 +125,7 @@ class User extends Authenticatable
         }
 
         // Özel güvenlik istisnaları (self_approve) Super Admin wildcard'ından muaf tutulur
-        if ($key === 'dosya.self_approve') {
+        if (in_array($key, ['dosya.self_approve', 'is_akisi.self_approve'], true)) {
             return $this->hasExplicitPermission($key);
         }
 

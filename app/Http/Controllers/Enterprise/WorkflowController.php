@@ -8,6 +8,8 @@ use App\Models\Role;
 use App\Models\User;
 use App\Models\WorkflowDefinition;
 use App\Models\WorkflowInstance;
+use App\Services\Enterprise\WorkflowGraphEngine;
+use App\Services\Notifications\CentralNotificationEngine;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -95,8 +97,8 @@ class WorkflowController extends Controller
         return redirect()->route('is_akisi.index', ['akis' => $def->id])->with('success', 'Yeni iş akışı taslağı oluşturuldu.');
     }
 
-    /** Görsel editörden gelen düğüm + bağlantı grafiğini gerçek veritabanına kaydeder ve sürümlendirir. */
-    public function saveGraph(Request $request, WorkflowDefinition $tanim): JsonResponse
+    /** Görsel editörden gelen düğüm + bağlantı grafiğini doğrular, kaydeder ve tam snapshot ile sürümlendirir. */
+    public function saveGraph(Request $request, WorkflowDefinition $tanim, WorkflowGraphEngine $engine): JsonResponse
     {
         $data = $request->validate([
             'name' => ['required', 'string', 'max:180'],
@@ -108,43 +110,55 @@ class WorkflowController extends Controller
             'graph.edges' => ['nullable', 'array'],
         ]);
 
-        $nodes = $data['graph']['nodes'];
-        $hasStart = collect($nodes)->contains(fn ($n) => ($n['type'] ?? '') === 'start');
-        $hasEnd = collect($nodes)->contains(fn ($n) => ($n['type'] ?? '') === 'end');
-        if (! $hasStart || ! $hasEnd) {
-            return response()->json(['ok' => false, 'message' => 'İş akışı en az bir Başlangıç ve bir Bitiş düğümü içermelidir.'], 422);
+        $isPublishing = $data['status'] === 'yayinda';
+        $validation = $engine->validateGraph($data['graph'], $isPublishing);
+        if (! $validation['valid']) {
+            return response()->json([
+                'ok' => false,
+                'message' => $validation['errors'][0] ?? 'Geçersiz iş akışı grafiği.',
+                'errors' => $validation['errors'],
+                'problem_nodes' => $validation['problem_nodes'],
+                'problem_edges' => $validation['problem_edges'],
+            ], 422);
         }
 
+        $nodes = $data['graph']['nodes'];
         $derivedSteps = collect($nodes)
-            ->filter(fn ($n) => in_array($n['category'] ?? '', ['onay', 'modul'], true))
+            ->filter(fn ($n) => $engine->isHumanApprovalNode($n))
             ->values()
             ->map(fn ($n, $i) => [
                 'order' => $i + 1,
                 'node_id' => $n['id'],
                 'title' => $n['label'] ?? 'Adım '.($i + 1),
                 'role_slug' => $n['config']['role_slug'] ?? 'yonetici',
+                'assignee_id' => $n['config']['assignee_id'] ?? null,
                 'due_days' => (int) ($n['config']['due_days'] ?? 2),
             ])->all();
 
+        $nextVersion = $isPublishing ? $tanim->version + 1 : $tanim->version;
         $versions = $tanim->versions_json ?? [];
-        $versions[] = [
-            'version' => $tanim->version,
-            'saved_at' => now()->format('d.m.Y H:i'),
-            'saved_by' => $request->user()->name,
-            'node_count' => count($nodes),
-            'status' => $data['status'],
-        ];
-        $versions = array_slice($versions, -15);
 
-        $nextVersion = $data['status'] === 'yayinda' ? $tanim->version + 1 : $tanim->version;
+        if ($isPublishing) {
+            // Değiştirilemez tam grafik snapshot kaydı
+            $versions[] = [
+                'version' => $nextVersion,
+                'saved_at' => now()->format('d.m.Y H:i'),
+                'saved_by' => $request->user()->name,
+                'node_count' => count($nodes),
+                'edge_count' => count($data['graph']['edges'] ?? []),
+                'status' => 'yayinda',
+                'graph_json' => $data['graph'],
+            ];
+            $versions = array_slice($versions, -20);
+        }
 
         $tanim->update([
             'name' => $data['name'],
             'description' => $data['description'] ?? $tanim->description,
             'module' => $data['module'],
             'status' => $data['status'],
-            'is_active' => $data['status'] === 'yayinda',
-            'published_at' => $data['status'] === 'yayinda' ? now() : $tanim->published_at,
+            'is_active' => $isPublishing,
+            'published_at' => $isPublishing ? now() : $tanim->published_at,
             'version' => $nextVersion,
             'graph_json' => $data['graph'],
             'steps_json' => ! empty($derivedSteps) ? $derivedSteps : ($tanim->steps_json ?? []),
@@ -160,6 +174,33 @@ class WorkflowController extends Controller
             'status' => $tanim->status,
             'saved_at' => now()->format('H:i:s'),
         ]);
+    }
+
+    /** Eski bir yayınlanmış sürüm snapshot'ını yeni bir taslak olarak geri yükler (eski sürüm geçmişini bozmaz). */
+    public function restoreVersion(Request $request, WorkflowDefinition $tanim): RedirectResponse
+    {
+        $data = $request->validate(['version' => ['required', 'integer', 'min:1']]);
+        $target = collect($tanim->versions_json ?? [])->firstWhere('version', (int) $data['version']);
+        abort_unless($target && ! empty($target['graph_json']), 404, 'İstenen sürüme ait tam grafik snapshot bulunamadı.');
+
+        $draft = WorkflowDefinition::create([
+            'code' => 'WF-'.strtoupper(Str::random(5)),
+            'name' => $tanim->name." (v{$target['version']} Geri Yükleme Taslağı)",
+            'description' => $tanim->description,
+            'module' => $tanim->module,
+            'version' => 1,
+            'status' => 'taslak',
+            'steps_json' => $tanim->steps_json,
+            'graph_json' => $target['graph_json'],
+            'versions_json' => [],
+            'is_active' => false,
+            'created_by' => $request->user()->id,
+        ]);
+
+        AuditLog::record('is_akisi', 'create', "İş akışı v{$target['version']} sürümü yeni taslak olarak geri yüklendi: {$draft->name}", $draft);
+
+        return redirect()->route('is_akisi.index', ['akis' => $draft->id])
+            ->with('success', "v{$target['version']} sürümü yeni taslak olarak geri yüklendi.");
     }
 
     /** Farklı Kaydet: mevcut akışı yeni taslak olarak kopyalar. */
@@ -181,143 +222,207 @@ class WorkflowController extends Controller
         return redirect()->route('is_akisi.index', ['akis' => $copy->id])->with('success', 'İş akışı kopyalandı.');
     }
 
-    /** Koşul düğümlerini gerçek örnek veriyle test eder ve izlenen düğüm yolunu döner. */
-    public function testRun(Request $request, WorkflowDefinition $tanim): JsonResponse
+    /** İzole simülasyon: gerçek DB veya bildirim değişikliği yapmadan koşul + grafik yolunu test eder. */
+    public function testRun(Request $request, WorkflowDefinition $tanim, WorkflowGraphEngine $engine): JsonResponse
     {
-        $moduleInput = mb_strtolower((string) $request->input('module', $tanim->module ?: 'egitim'));
-        $graph = $tanim->graph_json ?: WorkflowDefinition::sampleGraph($tanim->module);
-        $nodes = collect($graph['nodes'] ?? [])->keyBy('id');
-        $edges = collect($graph['edges'] ?? []);
+        $data = $request->validate([
+            'module' => ['nullable', 'string', 'max:50'],
+            'tutar' => ['nullable', 'numeric'],
+            'role' => ['nullable', 'string', 'max:50'],
+            'doc_type' => ['nullable', 'string', 'max:60'],
+            'decision' => ['nullable', 'in:onayla,reddet,revizyon'],
+            'graph' => ['nullable', 'array'],
+        ]);
 
-        $start = $nodes->firstWhere('type', 'start');
-        $path = [];
-        $visited = [];
-        $curr = $start['id'] ?? null;
+        $graph = ! empty($data['graph']['nodes']) ? $data['graph'] : ($tanim->graph_json ?: WorkflowDefinition::sampleGraph($tanim->module));
+        $context = [
+            'module' => $data['module'] ?? $tanim->module ?: 'egitim',
+            'tutar' => isset($data['tutar']) ? (float) $data['tutar'] : 0,
+            'role' => $data['role'] ?? ($request->user()->role?->slug ?? 'personel'),
+            'doc_type' => $data['doc_type'] ?? ($data['module'] ?? $tanim->module ?: 'egitim'),
+        ];
 
-        while ($curr && ! isset($visited[$curr]) && count($path) < 25) {
-            $visited[$curr] = true;
-            $node = $nodes->get($curr);
-            if (! $node) {
-                break;
-            }
-            $path[] = ['id' => $node['id'], 'label' => $node['label'], 'type' => $node['type']];
-            if ($node['type'] === 'end') {
-                break;
-            }
-            $outgoing = $edges->where('from', $curr)->values();
-            if ($outgoing->isEmpty()) {
-                break;
-            }
-            // Koşul veya onay düğümünde uygun dalı seç
-            $chosen = $outgoing->first(function ($e) use ($moduleInput) {
-                $lbl = mb_strtolower((string) ($e['label'] ?? ''));
+        $sim = $engine->simulate($graph, $context, $data['decision'] ?? 'onayla');
 
-                return $lbl !== '' && (str_contains($lbl, $moduleInput) || str_contains($lbl, 'onay'));
-            }) ?? $outgoing->first();
-            $curr = $chosen['to'] ?? null;
-        }
-
-        return response()->json(['ok' => true, 'path' => $path, 'steps_count' => count($path)]);
+        return response()->json($sim);
     }
 
-    public function startInstance(Request $request): RedirectResponse
+    public function startInstance(Request $request, WorkflowGraphEngine $engine, CentralNotificationEngine $notifications): RedirectResponse
     {
         $data = $request->validate([
             'workflow_definition_id' => ['required', 'exists:workflow_definitions,id'],
             'subject_label' => ['required', 'string', 'max:200'],
             'subject_id' => ['nullable', 'integer'],
             'context_module' => ['nullable', 'string', 'max:40'],
+            'tutar' => ['nullable', 'numeric', 'min:0'],
+            'doc_type' => ['nullable', 'string', 'max:60'],
         ]);
 
         $def = WorkflowDefinition::findOrFail($data['workflow_definition_id']);
         $graph = $def->graph_json ?: WorkflowDefinition::sampleGraph($def->module);
-        $firstApprovalNode = collect($graph['nodes'] ?? [])->first(fn ($n) => ($n['category'] ?? '') === 'onay' || ($n['category'] ?? '') === 'modul');
+        $nodes = collect($graph['nodes'] ?? [])->keyBy('id');
+        $startNode = $nodes->firstWhere('type', 'start');
+        abort_unless($startNode, 422, 'İş akışı geçerli bir başlangıç düğümüne sahip değil.');
 
-        $inst = WorkflowInstance::create([
-            'workflow_definition_id' => $def->id,
-            'definition_version' => $def->version,
-            'subject_type' => $data['context_module'] ?? $def->module,
-            'subject_id' => (int) ($data['subject_id'] ?? 0),
-            'subject_label' => $data['subject_label'],
-            'current_step' => 1,
-            'current_node_id' => $firstApprovalNode['id'] ?? 'n_approve',
-            'status' => 'devam_ediyor',
-            'due_at' => now()->addDays(3),
-            'context_json' => ['module' => $data['context_module'] ?? $def->module],
-            'step_logs_json' => [[
-                'step' => 0,
-                'node_id' => 'n_start',
-                'action' => 'baslatildi',
-                'by' => $request->user()->name,
-                'at' => now()->format('d.m.Y H:i'),
-            ]],
-            'started_by' => $request->user()->id,
-        ]);
+        $context = [
+            'module' => $data['context_module'] ?? $def->module,
+            'tutar' => isset($data['tutar']) ? (float) $data['tutar'] : 0,
+            'doc_type' => $data['doc_type'] ?? ($data['context_module'] ?? $def->module),
+            'role' => $request->user()->role?->slug ?? 'personel',
+            // Çalışan süreç, başladığı sürümün grafik snapshot'ı ile devam eder
+            'graph_snapshot' => $graph,
+        ];
 
-        AuditLog::record('is_akisi', 'create', "İş akışı başlatıldı: {$def->name} ({$inst->subject_label})", $inst);
+        $advance = $engine->advanceFrom($graph, $startNode['id'], $context, null);
+        $nextNode = $advance['next_node'];
+        $terminal = $advance['terminal_status'];
+        $dueDays = max(1, (int) ($nextNode['config']['due_days'] ?? 3));
+
+        $inst = DB::transaction(function () use ($def, $data, $startNode, $nextNode, $terminal, $dueDays, $context, $advance, $request) {
+            $created = WorkflowInstance::create([
+                'workflow_definition_id' => $def->id,
+                'definition_version' => $def->version,
+                'subject_type' => $data['context_module'] ?? $def->module,
+                'subject_id' => (int) ($data['subject_id'] ?? 0),
+                'subject_label' => $data['subject_label'],
+                'current_step' => 1,
+                'current_node_id' => $nextNode['id'] ?? $startNode['id'],
+                'status' => $terminal ?? 'devam_ediyor',
+                'due_at' => $terminal ? null : now()->addDays($dueDays),
+                'completed_at' => $terminal ? now() : null,
+                'context_json' => $context,
+                'step_logs_json' => [[
+                    'step' => 0,
+                    'node_id' => $startNode['id'],
+                    'action' => 'baslatildi',
+                    'edges' => $advance['edges_taken'],
+                    'by' => $request->user()->name,
+                    'at' => now()->format('d.m.Y H:i'),
+                ]],
+                'started_by' => $request->user()->id,
+            ]);
+
+            AuditLog::record('is_akisi', 'create', "İş akışı başlatıldı: {$def->name} ({$created->subject_label})", $created);
+
+            return $created;
+        });
+
+        $notifications->notifyWorkflowEvent($inst, 'started', $request->user(), $nextNode);
+        if (! $terminal && $nextNode) {
+            $notifications->notifyWorkflowEvent($inst, 'step_assigned', $request->user(), $nextNode);
+        }
 
         return redirect()->route('is_akisi.index', ['surec' => $inst->id])->with('success', 'İş akışı süreci başlatıldı.');
     }
 
-    public function decide(Request $request, WorkflowInstance $surec): RedirectResponse
+    public function decide(Request $request, WorkflowInstance $surec, WorkflowGraphEngine $engine, CentralNotificationEngine $notifications): RedirectResponse|JsonResponse
     {
         $data = $request->validate([
             'decision' => ['required', 'in:onayla,reddet,revizyon'],
             'note' => ['nullable', 'string', 'max:400'],
+            'idempotency_key' => ['nullable', 'string', 'max:120'],
         ]);
 
-        abort_unless($surec->status === 'devam_ediyor', 422, 'Bu süreç zaten sonuçlanmış.');
+        $outcome = DB::transaction(function () use ($surec, $data, $request, $engine) {
+            $locked = WorkflowInstance::with('definition')->where('id', $surec->id)->lockForUpdate()->firstOrFail();
 
-        // 4-göz ilkesi: kullanıcı kendi başlattığı süreci onaylayamaz (Super Admin hariç)
-        abort_if($surec->started_by === $request->user()->id && ! $request->user()->isSuperAdmin(), 403, 'Kendi başlattığınız iş akışı adımını onaylayamazsınız.');
-
-        DB::transaction(function () use ($surec, $data, $request) {
-            $locked = WorkflowInstance::where('id', $surec->id)->lockForUpdate()->firstOrFail();
-            abort_unless($locked->status === 'devam_ediyor', 422, 'Bu adım zaten işlenmiş.');
-
-            $steps = $locked->definition->steps_json ?? [];
+            // Idempotency: aynı istek anahtarı daha önce işlendiyse ikinci kez uygulama
             $logs = $locked->step_logs_json ?? [];
+            if (! empty($data['idempotency_key'])) {
+                foreach ($logs as $entry) {
+                    if (($entry['idempotency_key'] ?? null) === $data['idempotency_key']) {
+                        return ['idempotent' => true, 'instance' => $locked, 'next_node' => null, 'event' => null];
+                    }
+                }
+            }
+
+            abort_unless($locked->status === 'devam_ediyor', 422, 'Bu süreç zaten sonuçlanmış veya bu adım işlenmiş.');
+
+            $context = $locked->context_json ?? [];
+            $graph = $context['graph_snapshot'] ?? ($locked->definition?->graph_json ?: WorkflowDefinition::sampleGraph($locked->subject_type ?: 'genel'));
+            $nodes = collect($graph['nodes'] ?? [])->keyBy('id');
+            $currentNode = $nodes->get($locked->current_node_id) ?? ['id' => $locked->current_node_id, 'label' => 'Onay Adımı', 'config' => []];
+
+            // 4-göz + Düğüm Rolü + Atanan Kullanıcı kontrolü
+            $authCheck = $engine->canUserActOnNode($request->user(), $currentNode, (int) $locked->started_by);
+            abort_unless($authCheck['allowed'], 403, $authCheck['reason']);
+
+            $advance = $engine->advanceFrom($graph, (string) $locked->current_node_id, $context, $data['decision']);
+            $nextNode = $advance['next_node'];
+            $terminal = $advance['terminal_status'];
+
             $logs[] = [
                 'step' => $locked->current_step,
                 'node_id' => $locked->current_node_id,
+                'node_label' => $currentNode['label'] ?? $locked->current_node_id,
                 'action' => $data['decision'],
                 'note' => $data['note'] ?? null,
+                'edges' => $advance['edges_taken'],
+                'idempotency_key' => $data['idempotency_key'] ?? null,
                 'by' => $request->user()->name,
+                'by_id' => $request->user()->id,
                 'at' => now()->format('d.m.Y H:i'),
             ];
 
-            if ($data['decision'] === 'reddet') {
+            if ($terminal === 'reddedildi' || $data['decision'] === 'reddet') {
                 $locked->update([
                     'status' => 'reddedildi',
-                    'current_node_id' => 'n_notify_reject',
+                    'current_node_id' => $nextNode['id'] ?? $locked->current_node_id,
                     'completed_at' => now(),
                     'step_logs_json' => $logs,
                 ]);
-            } elseif ($data['decision'] === 'revizyon') {
+                $event = 'rejected';
+            } elseif ($terminal === 'revizyon_bekliyor' || $data['decision'] === 'revizyon') {
                 $locked->update([
-                    'current_node_id' => 'n_revision',
+                    'current_node_id' => $nextNode['id'] ?? $locked->current_node_id,
                     'step_logs_json' => $logs,
                 ]);
-            } elseif ($locked->current_step >= max(1, count($steps))) {
+                $event = 'revision';
+            } elseif ($terminal === 'onaylandi') {
                 $locked->update([
                     'status' => 'onaylandi',
-                    'current_node_id' => 'n_end',
+                    'current_node_id' => $nextNode['id'] ?? 'n_end',
                     'completed_at' => now(),
                     'step_logs_json' => $logs,
                 ]);
+                $event = 'completed';
             } else {
-                $nextStep = $locked->current_step + 1;
-                $nextNodeId = $steps[$nextStep - 1]['node_id'] ?? 'n_approve';
+                $dueDays = max(1, (int) ($nextNode['config']['due_days'] ?? 3));
                 $locked->update([
-                    'current_step' => $nextStep,
-                    'current_node_id' => $nextNodeId,
+                    'current_step' => $locked->current_step + 1,
+                    'current_node_id' => $nextNode['id'] ?? $locked->current_node_id,
+                    'due_at' => now()->addDays($dueDays),
                     'step_logs_json' => $logs,
                 ]);
+                $event = 'approved';
             }
 
-            AuditLog::record('is_akisi', $data['decision'] === 'onayla' ? 'approve' : 'reject', "İş akışı adımı ({$locked->subject_label}): {$data['decision']}", $locked);
+            AuditLog::record(
+                'is_akisi',
+                $data['decision'] === 'onayla' ? 'approve' : 'reject',
+                "İş akışı adımı ({$locked->subject_label} · ".($currentNode['label'] ?? $locked->current_node_id)."): {$data['decision']}",
+                $locked
+            );
+
+            return ['idempotent' => false, 'instance' => $locked->fresh(), 'next_node' => $nextNode, 'event' => $event];
         });
 
-        return back()->with('success', 'İş akışı kararı kaydedildi.');
+        if (! $outcome['idempotent'] && $outcome['event']) {
+            $notifications->notifyWorkflowEvent($outcome['instance'], $outcome['event'], $request->user(), $outcome['next_node']);
+            if ($outcome['event'] === 'approved' && $outcome['next_node']) {
+                $notifications->notifyWorkflowEvent($outcome['instance'], 'step_assigned', $request->user(), $outcome['next_node']);
+            }
+        }
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'ok' => true,
+                'idempotent' => $outcome['idempotent'],
+                'status' => $outcome['instance']->status,
+                'current_node_id' => $outcome['instance']->current_node_id,
+            ]);
+        }
+
+        return back()->with('success', $outcome['idempotent'] ? 'Bu onay işlemi daha önce kaydedilmiş.' : 'İş akışı kararı kaydedildi.');
     }
 }

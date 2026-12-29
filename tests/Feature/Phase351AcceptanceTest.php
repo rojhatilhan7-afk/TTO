@@ -55,6 +55,7 @@ class Phase351AcceptanceTest extends TestCase
             ->assertJson(['ok' => true]);
 
         // 4-göz kuralı: Yönetici kendi başlattığı süreci onaylayamamalı (403)
+        $manager2 = $this->userWithRole('yonetici');
         $this->actingAs($manager)->post(route('is_akisi.start'), [
             'workflow_definition_id' => $def->id,
             'subject_label' => 'Yönetici Kendi Talebi',
@@ -62,8 +63,8 @@ class Phase351AcceptanceTest extends TestCase
         $inst = WorkflowInstance::latest('id')->firstOrFail();
 
         $this->actingAs($manager)->post(route('is_akisi.decide', $inst), ['decision' => 'onayla'])->assertForbidden();
-        // Revizyon ve onay Super Admin tarafından yapılabilir
-        $this->actingAs($admin)->post(route('is_akisi.decide', $inst), ['decision' => 'revizyon', 'note' => 'Belge eksik'])->assertRedirect();
+        // Revizyon ilgili rolün (yonetici) başka bir yetkilisi tarafından yapılabilir
+        $this->actingAs($manager2)->post(route('is_akisi.decide', $inst), ['decision' => 'revizyon', 'note' => 'Belge eksik'])->assertRedirect();
         $this->assertSame('n_revision', $inst->fresh()->current_node_id);
 
         // Salt görüntüleme kullanıcısı grafik kaydedemez (403)

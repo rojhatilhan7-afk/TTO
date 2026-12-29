@@ -100,17 +100,20 @@ class MasterEnterprisePlatformTest extends TestCase
         $admin = $this->userWithRole('super-admin');
         $viewer = $this->userWithRole('goruntuleme');
 
+        $manager = $this->userWithRole('yonetici');
+        $requester = $this->userWithRole('personel');
         WorkflowDefinition::ensureDefaults();
         $def = WorkflowDefinition::where('code', 'WF-EGITIM')->first();
 
-        $this->actingAs($admin)->post(route('is_akisi.start'), [
+        $this->actingAs($manager)->post(route('is_akisi.start'), [
             'workflow_definition_id' => $def->id,
             'subject_label' => 'Test Eğitim Onayı',
         ])->assertRedirect();
 
         $inst = WorkflowInstance::first();
         $this->assertSame(1, $inst->current_step);
-        $this->actingAs($admin)->post(route('is_akisi.decide', $inst), ['decision' => 'onayla'])->assertRedirect();
+        $manager2 = $this->userWithRole('yonetici');
+        $this->actingAs($manager2)->post(route('is_akisi.decide', $inst), ['decision' => 'onayla'])->assertRedirect();
         $this->assertSame(2, $inst->fresh()->current_step);
         $this->actingAs($admin)->post(route('is_akisi.decide', $inst), ['decision' => 'onayla'])->assertRedirect();
         $this->assertSame('onaylandi', $inst->fresh()->status);

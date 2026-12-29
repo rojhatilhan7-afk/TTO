@@ -91,9 +91,28 @@ class Document extends Model
         return ($this->approval_status ?? 'onaylandi') === 'onaylandi';
     }
 
-    /** Onaysız dosyalar yalnızca yükleyen kullanıcı veya onay yetkisi olan yöneticilerce görüntülenebilir/indirilebilir. */
+    /** Onaysız dosyalar yalnızca yükleyen kullanıcı veya onay yetkisi olan yöneticilerce görüntülenebilir/indirilebilir; modül bazlı erişim de doğrulanır. */
     public function canBeAccessedBy(User $user): bool
     {
+        $modulePermissions = [
+            'egitim' => 'egitim.view',
+            'destek' => 'destek.view',
+            'girisimcilik' => 'girisimcilik.view',
+            'usi' => 'usi.view',
+            'fsmh' => 'fsmh.view',
+            'proje' => 'proje.view',
+            'demirbas' => 'demirbas.view',
+            'personel' => 'personel.view',
+            'stajyer' => 'stajyer.view',
+            'yazisma' => 'correspondence.view',
+        ];
+
+        if ($this->module_key && isset($modulePermissions[$this->module_key]) && ! $user->isSuperAdmin()) {
+            if (! $user->can($modulePermissions[$this->module_key])) {
+                return false;
+            }
+        }
+
         if ($this->isApproved()) {
             return true;
         }
