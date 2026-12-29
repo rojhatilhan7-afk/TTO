@@ -1,0 +1,54 @@
+services:
+  app:
+    build:
+      context: ./docker
+    container_name: tto_app
+    working_dir: /var/www/html
+    command: sh -c "until php -r 'new PDO(\"mysql:host=db;dbname=tto\",\"tto\",\"tto_secret\");' 2>/dev/null; do echo waiting-db; sleep 2; done; php artisan serve --host=0.0.0.0 --port=8000"
+    volumes:
+      - ./:/var/www/html
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  worker:
+    image: ttopanel-app:latest
+    container_name: tto_worker
+    working_dir: /var/www/html
+    command: sh -c "until php -r 'new PDO(\"mysql:host=db;dbname=tto\",\"tto\",\"tto_secret\");' 2>/dev/null; do sleep 3; done; php artisan queue:work --sleep=3 --tries=3 --timeout=120"
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  scheduler:
+    image: ttopanel-app:latest
+    container_name: tto_scheduler
+    working_dir: /var/www/html
+    command: sh -c "until php -r 'new PDO(\"mysql:host=db;dbname=tto\",\"tto\",\"tto_secret\");' 2>/dev/null; do sleep 3; done; php artisan schedule:work"
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  db:
+    image: mysql:8.0
+    container_name: tto_db
+    environment:
+      MYSQL_DATABASE: tto
+      MYSQL_USER: tto
+      MYSQL_PASSWORD: tto_secret
+      MYSQL_ROOT_PASSWORD: root_secret
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - tto_db_data:/var/lib/mysql
+    ports:
+      - "3307:3306"
+    restart: unless-stopped
+
+volumes:
+  tto_db_data:
