@@ -433,11 +433,6 @@ class StudioController extends Controller
 
     private function sanitizeHtml(string $html): string
     {
-        $clean = preg_replace('/<(script|iframe|object|embed|form|meta|link)\b[^>]*>.*?<\/\1>/is', '', $html) ?? $html;
-        $clean = preg_replace('/<(script|iframe|object|embed|meta|link)\b[^>]*\/?>/is', '', $clean) ?? $clean;
-        $clean = preg_replace('/\son[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $clean) ?? $clean;
-        $clean = preg_replace('/javascript\s*:/i', '', $clean) ?? $clean;
-
-        return $clean;
+        return \App\Services\Studio\HtmlSanitizer::clean($html);
     }
 }

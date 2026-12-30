@@ -115,7 +115,7 @@
                         ['approve_unit','onay','bi-people','Birim Sorumlusu Onayı'],
                         ['approve_multi','onay','bi-check2-all','Çoklu Onay'],
                         ['approve_seq','onay','bi-list-ol','Sıralı Onay'],
-                        ['approve_parallel','onay','bi-diagram-2','Paralel Onay'],
+                        ['approve_parallel','onay','bi-diagram-2','Paralel Onay (Tekli Geçiş)'],
                         ['reject','onay','bi-x-circle','Ret'],
                         ['revision_request','onay','bi-arrow-return-left','Revizyon Talebi'],
                     ],

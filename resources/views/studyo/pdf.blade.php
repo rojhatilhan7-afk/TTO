@@ -19,7 +19,7 @@
     @if($doc->header_text)
         <div class="doc-header">{{ $doc->header_text }}</div>
     @endif
-    <div class="doc-body">{!! $doc->body_html !!}</div>
+    <div class="doc-body">{!! $safeBodyHtml ?? \App\Services\Studio\HtmlSanitizer::clean($doc->body_html) !!}</div>
     @if($doc->footer_text)
         <div class="doc-footer">{{ $doc->footer_text }} · Belge No: {{ $doc->document_no }} · Sürüm v{{ $doc->current_version }}</div>
     @endif

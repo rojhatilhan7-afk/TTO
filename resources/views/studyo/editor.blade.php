@@ -124,8 +124,9 @@
                 </div>
 
                 <div class="card-body p-4" style="background: var(--bg);">
-                    <div id="studioCanvas" contenteditable="true" class="bg-white text-dark shadow-sm mx-auto p-5 rounded-1" style="min-height: 620px; max-width: 820px; line-height: 1.65; outline: none; border: 1px solid var(--border);">{!! $doc->body_html !!}</div>
-                    <textarea name="body_html" id="studioBodyInput" class="d-none">{{ $doc->body_html }}</textarea>
+                    @php($sanitizedBodyHtml = \App\Services\Studio\HtmlSanitizer::clean($doc->body_html))
+                    <div id="studioCanvas" contenteditable="true" class="bg-white text-dark shadow-sm mx-auto p-5 rounded-1" style="min-height: 620px; max-width: 820px; line-height: 1.65; outline: none; border: 1px solid var(--border);">{!! $sanitizedBodyHtml !!}</div>
+                    <textarea name="body_html" id="studioBodyInput" class="d-none">{{ $sanitizedBodyHtml }}</textarea>
                 </div>
 
                 <div class="card-footer d-flex flex-wrap justify-content-between align-items-center gap-2">

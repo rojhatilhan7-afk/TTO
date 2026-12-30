@@ -25,7 +25,8 @@ class StudioExportService
         $size = in_array($settings['size'] ?? 'a4', ['a4', 'a5', 'letter'], true) ? $settings['size'] : 'a4';
         $orientation = ($settings['orientation'] ?? 'portrait') === 'landscape' ? 'landscape' : 'portrait';
 
-        $pdf = Pdf::loadView('studyo.pdf', ['doc' => $doc, 'settings' => $settings])
+        $safeBodyHtml = HtmlSanitizer::clean($doc->body_html);
+        $pdf = Pdf::loadView('studyo.pdf', ['doc' => $doc, 'settings' => $settings, 'safeBodyHtml' => $safeBodyHtml])
             ->setPaper($size, $orientation);
 
         $filename = Str::slug($doc->document_no.'-'.$doc->title).'.pdf';
@@ -39,7 +40,9 @@ class StudioExportService
         $size = in_array($settings['size'] ?? 'a4', ['a4', 'a5', 'letter'], true) ? $settings['size'] : 'a4';
         $orientation = ($settings['orientation'] ?? 'portrait') === 'landscape' ? 'landscape' : 'portrait';
 
-        return Pdf::loadView('studyo.pdf', ['doc' => $doc, 'settings' => $settings])
+        $safeBodyHtml = HtmlSanitizer::clean($doc->body_html);
+
+        return Pdf::loadView('studyo.pdf', ['doc' => $doc, 'settings' => $settings, 'safeBodyHtml' => $safeBodyHtml])
             ->setPaper($size, $orientation)
             ->output();
     }
@@ -110,7 +113,8 @@ class StudioExportService
 
     public function toHtmlResponse(StudioDocument $doc): Response
     {
-        $html = view('studyo.pdf', ['doc' => $doc, 'settings' => $doc->page_settings_json ?? []])->render();
+        $safeBodyHtml = HtmlSanitizer::clean($doc->body_html);
+        $html = view('studyo.pdf', ['doc' => $doc, 'settings' => $doc->page_settings_json ?? [], 'safeBodyHtml' => $safeBodyHtml])->render();
         $filename = Str::slug($doc->document_no.'-'.$doc->title).'.html';
 
         return response($html, 200, [
